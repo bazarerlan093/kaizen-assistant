@@ -129,6 +129,93 @@ function filteredData(){
   return periodOk&&(!fs||x.status===fs)&&searchOk;
  });
 }
+
+let telegramActionBusy=false;
+const telegramLinked=x=>Boolean(String(x?.telegram_chat_id??"").trim());
+const telegramName=x=>String(x??"").normalize("NFC").trim().replace(/\s+/g," ").toLocaleLowerCase("ru-RU");
+function telegramPhone(x){
+  let n=String(x??"").replace(/\D/g,"");
+  if(n.length===11&&n[0]==="8") n="7"+n.slice(1);
+  if(n.length===10) n="7"+n;
+  return n.length>=11&&n.length<=15?n:"";
+}
+function sameTelegramEmployee(a,b){
+  const n=telegramName(a?.employee_name),p=telegramPhone(a?.phone);
+  return Boolean(n&&p&&n===telegramName(b?.employee_name)&&p===telegramPhone(b?.phone));
+}
+function telegramPlan(x){
+  if(!x)return null;
+  const related=all.filter(y=>sameTelegramEmployee(x,y)),sources=related.filter(telegramLinked);
+  if(!sources.length||new Set(sources.map(y=>String(y.telegram_chat_id).trim())).size!==1)return null;
+  const targets=telegramLinked(x)?related.filter(y=>!telegramLinked(y)):[x];
+  if(!targets.length)return null;
+  return {source:telegramLinked(x)?x:sources[0],targets};
+}
+function safeUnlinkedUpdate(query,row){
+  return row.telegram_chat_id==null?query.is("telegram_chat_id",null):query.eq("telegram_chat_id",row.telegram_chat_id);
+}
+async function connectTelegram(id){
+  if(telegramActionBusy)return;
+  const x=all.find(v=>v.id===id),plan=telegramPlan(x);
+  if(!plan){alert("Нет однозначного подтверждённого Telegram. Выдайте личную ссылку.");return;}
+  const listed=plan.targets.map(t=>t.kaizen_number+" — "+t.status).join("\n");
+  if(!confirm("Подтвердите, что эти заявки принадлежат одному сотруднику:\n"+x.employee_name+"\n\nTelegram подтверждён по заявке "+plan.source.kaizen_number+".\n\nПодключить:\n"+listed+"\n\nРанее принятые решения будут поставлены на отправку. Продолжить?"))return;
+  telegramActionBusy=true;
+  let connected=0;
+  try{
+    const {data:source,error:sourceError}=await sb.from("kaizen").select("id,employee_name,phone,telegram_chat_id").eq("id",plan.source.id).single();
+    if(sourceError||!source||!telegramLinked(source)||String(source.telegram_chat_id)!==String(plan.source.telegram_chat_id)||!sameTelegramEmployee(x,source))throw new Error("Данные подтверждённой заявки изменились. Обновите список.");
+    for(const target of plan.targets){
+      if(!sameTelegramEmployee(source,target))throw new Error("Данные сотрудника не совпадают.");
+      let query=sb.from("kaizen").update({telegram_chat_id:String(source.telegram_chat_id)}).eq("id",target.id).eq("employee_name",target.employee_name).eq("phone",target.phone);
+      const {data,error}=await safeUnlinkedUpdate(query,target).select("id").maybeSingle();
+      if(error)throw error;
+      if(data)connected++;
+    }
+    alert("Подключено заявок: "+connected+" из "+plan.targets.length+". Для рассмотренных заявок ответ поставлен на отправку.");
+  }catch(e){alert("Подключено: "+connected+". "+(e.message||String(e)));}
+  finally{telegramActionBusy=false;await load();}
+}
+async function resendTelegram(id){
+  if(telegramActionBusy)return;
+  const x=all.find(v=>v.id===id);
+  if(!x||!telegramLinked(x)||!["Одобрено","Отклонено"].includes(x.status)){alert("Нужно подключить Telegram и принять решение.");return;}
+  if(!confirm("Повторно отправить сохранённое решение по "+x.kaizen_number+" сотруднику "+x.employee_name+"?"))return;
+  telegramActionBusy=true;
+  try{
+    const {data,error}=await sb.from("kaizen").update({telegram_resend_requested_at:new Date().toISOString()}).eq("id",x.id).eq("telegram_chat_id",x.telegram_chat_id).in("status",["Одобрено","Отклонено"]).select("id").maybeSingle();
+    if(error)throw error;
+    if(!data)throw new Error("Заявка изменилась. Обновите список.");
+    alert("Запрос на повторную отправку принят. Проверьте получение у сотрудника.");
+  }catch(e){alert("Не удалось отправить: "+(e.message||String(e)));}
+  finally{telegramActionBusy=false;await load();}
+}
+async function issueTelegramLink(id){
+  if(telegramActionBusy)return;
+  const x=all.find(v=>v.id===id);
+  if(!x||telegramLinked(x)){alert("Telegram уже подключён.");return;}
+  const additional=x.telegram_claim_hash?"\nПредыдущая ссылка перестанет действовать.":"";
+  if(!confirm("Создать личную ссылку для "+x.kaizen_number+"?\nПередайте её только подтверждённому инициатору: "+x.employee_name+"."+additional))return;
+  telegramActionBusy=true;
+  try{
+    const claim=await makeTelegramClaim();
+    let query=safeUnlinkedUpdate(sb.from("kaizen").update({telegram_claim_hash:claim.hash}).eq("id",x.id),x);
+    query=x.telegram_claim_hash?query.eq("telegram_claim_hash",x.telegram_claim_hash):query.is("telegram_claim_hash",null);
+    const {data,error}=await query.select("id").maybeSingle();
+    if(error)throw error;
+    if(!data)throw new Error("Данные заявки изменились. Обновите список.");
+    const link="https://t.me/AlyansMTS_bot?start="+encodeURIComponent(claim.code);
+    window.prompt("Передайте ссылку только инициатору. / Сілтемені тек өтінім иесіне жіберіңіз.",link);
+  }catch(e){alert("Не удалось создать ссылку: "+(e.message||String(e)));}
+  finally{telegramActionBusy=false;await load();}
+}
+async function makeTelegramClaim(){
+  const bytes=crypto.getRandomValues(new Uint8Array(16));
+  const code="C_"+Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(code));
+  return {code,hash:Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("")};
+}
+
 function render(){
  const data=filteredData();
  $("count").textContent="Показано: "+data.length+" из "+all.length;
@@ -157,9 +244,13 @@ function render(){
      buttons+=`<button class="helperBtn" onclick="createHelperPayment('${x.id}')">👥 Участник</button>`;
    }
    if(x.status==="Одобрено") buttons+=`<button class="completeBtn" onclick="completeIdea('${x.id}')">✅ Завершить / Аяқталды</button>`;
+   const tgLinked=telegramLinked(x),tgPlan=telegramPlan(x);
+   if(tgPlan) buttons+=`<button style="background:#1769aa" onclick="connectTelegram('${x.id}')">🔗 Связать Telegram (${tgPlan.targets.length})</button>`;
+   if(!tgLinked) buttons+=`<button class="secondary" onclick="issueTelegramLink('${x.id}')">🔗 Личная ссылка / Жеке сілтеме</button>`;
+   if(tgLinked&&["Одобрено","Отклонено"].includes(x.status)) buttons+=`<button style="background:#1769aa" onclick="resendTelegram('${x.id}')">📨 Повторить ответ / Қайта жіберу</button>`;
    return `<tr>
    <td><b>${esc(x.kaizen_number)}</b><br><span class="muted">${new Date(x.created_at).toLocaleString("ru-RU")}</span></td>
-   <td><b>${esc(x.employee_name)}</b><br>${esc(x.phone||"")}</td>
+   <td><b>${esc(x.employee_name)}</b><br>${esc(x.phone||"")}<div style="margin-top:6px;font-size:12px;font-weight:bold;color:${tgLinked?"#087443":"#9a6700"}">Telegram: ${tgLinked?"✅ Подключён / Қосылған":"⚠️ Не подключён / Қосылмаған"}</div></td>
    <td>${esc(x.area)}<br>${esc(x.category||"")}</td>
    <td><b>Проблема:</b> ${esc(x.problem)}<br><b>Идея:</b> ${esc(x.idea)}<br><b>Эффект:</b> ${esc(x.expected_effect)}</td>
    <td><span class="badge ${cls}">${esc(x.status)}</span>${x.rejection_reason?`<div style="margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere"><b>Причина:</b> ${esc(x.rejection_reason)}</div>`:""}${payInfo}</td>
