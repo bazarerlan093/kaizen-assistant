@@ -26,6 +26,17 @@ button:disabled{opacity:.6;cursor:wait}
 .err{background:#fee4e2;padding:12px;border-radius:9px}
 .small{font-size:13px;color:#667085}
 @media(max-width:600px){.grid{grid-template-columns:1fr}.full{grid-column:auto}}
+.tg-device{background:#eef7ff;border:1px solid #c9e2f6;border-radius:12px;padding:14px;margin-bottom:16px}
+.tg-device.tg-connected{background:#eaf7ee;border-color:#b7e3c5}
+.tg-device p{margin:7px 0 10px}
+.tg-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.tg-link{background:#229ed9;color:#fff;text-decoration:none;border-radius:9px;font-size:14px;font-weight:bold;padding:11px 13px;display:inline-block}
+.tg-secondary{background:#e5edf4;color:#18334b;font-size:13px;padding:9px 12px}
+.tg-device [hidden]{display:none!important}
+.tg-code-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px}
+.tg-code-row input{width:150px;flex:1 1 120px;letter-spacing:2px}
+.tg-code-row button{flex:1 1 210px;font-size:13px}
+.tg-device-message{font-size:13px;font-weight:bold;color:#11643e;min-height:0;margin:8px 0 0}
 </style>
 </head>
 <body>
@@ -38,6 +49,24 @@ button:disabled{opacity:.6;cursor:wait}
 <div class="card">
 <h2>📝 Подать Кайдзен / Кайдзен ұсыну</h2>
 <div id="connection" class="small">Проверка подключения...</div><br>
+
+<section id="tgDeviceBox" class="tg-device" aria-label="Подключение Telegram">
+  <strong id="tgDeviceStatus" aria-live="polite">⏳ Проверка Telegram / Telegram тексерілуде</strong>
+  <p id="tgDeviceNote" class="small">Проверка подключения...</p>
+  <div class="tg-actions">
+    <a id="tgDeviceConnect" class="tg-link" target="_blank" rel="noopener noreferrer" hidden>📲 Подключить один раз / Бір рет қосылу</a>
+    <button id="tgDeviceReset" class="tg-secondary" type="button" hidden>Начать заново / Қайта бастау</button>
+    <button id="tgDeviceDisconnect" class="tg-secondary" type="button" hidden>Это не я — отключить / Ажырату</button>
+  </div>
+  <div id="tgDeviceConfirmArea" hidden style="margin-top:10px">
+    <label for="tgDeviceCode">Код из Telegram / Telegram коды</label>
+    <div class="tg-code-row">
+      <input id="tgDeviceCode" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="8 цифр / 8 сан">
+      <button id="tgDeviceConfirm" type="button">Запомнить на личном устройстве / Жеке құрылғыда сақтау</button>
+    </div>
+  </div>
+  <p id="tgDeviceMessage" class="tg-device-message" aria-live="polite"></p>
+</section>
 
 <form id="form">
 <div class="grid">
@@ -85,7 +114,9 @@ function esc(x){
   return String(x ?? "").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[m]));
 }
 function number(){
-  return "KZ-"+new Date().getFullYear()+"-"+Math.random().toString(36).slice(2,8).toUpperCase();
+  const alphabet="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const chars=Array.from(crypto.getRandomValues(new Uint32Array(6)),b=>alphabet[b%36]).join("");
+  return "KZ-"+new Date().getFullYear()+"-"+chars;
 }
 function qr(t){
   return "https://api.qrserver.com/v1/create-qr-code/?size=180x180&data="+encodeURIComponent(t);
@@ -132,12 +163,129 @@ async function makeTelegramClaim(){
   return {code,hash:Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("")};
 }
 
+const ACTIVE_DEVICE_KEY="kaizen-assistant.telegram-device-v1";
+const PENDING_DEVICE_KEY="kaizen-assistant.telegram-pending-v1";
+const TOKEN_FORMAT=/^[0-9a-f]{64}$/;
+let activeDeviceToken=null,pendingDeviceToken=null,pendingDevicePayload=null;
+let deviceBusy=false,deviceRefreshVersion=0,linkedAttempt=null;
+
+function deviceStoreGet(kind,key){try{return window[kind].getItem(key)}catch{return null}}
+function deviceStoreSet(kind,key,value){try{window[kind].setItem(key,value);return true}catch{return false}}
+function deviceStoreRemove(kind,key){try{window[kind].removeItem(key)}catch{}}
+function storedToken(kind,key){const value=deviceStoreGet(kind,key);return value&&TOKEN_FORMAT.test(value)?value:null}
+function randomDeviceToken(){return Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("")}
+async function makeDevicePayload(token){
+  const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(token)));
+  return "D_"+btoa(String.fromCharCode(...digest.slice(0,16))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+}
+async function ensurePendingDevice(){
+  if(!pendingDeviceToken){pendingDeviceToken=storedToken("sessionStorage",PENDING_DEVICE_KEY)||randomDeviceToken();deviceStoreSet("sessionStorage",PENDING_DEVICE_KEY,pendingDeviceToken)}
+  pendingDevicePayload=await makeDevicePayload(pendingDeviceToken);
+  return pendingDevicePayload;
+}
+async function deviceApi(action,token,extra={},timeout=15000){
+  const response=await fetchWithTimeout(SUPABASE_URL+"/functions/v1/kaizen-device-session",{
+    method:"POST",headers:headers(),body:JSON.stringify({action,token,...extra})
+  },timeout);
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok){const e=new Error("Не удалось выполнить запрос Telegram. Попробуйте ещё раз.");e.code=result.error||"network_error";throw e}
+  return result;
+}
+function showDevice(state,message=""){
+  const connected=state==="connected",checking=state==="checking";
+  $("tgDeviceStatus").textContent=connected?"✅ Telegram уже подключён / Telegram қосылған":checking?"⏳ Проверка Telegram / Telegram тексерілуде":"📲 Telegram: однократное подключение / Бір рет қосылу";
+  $("tgDeviceBox").classList.toggle("tg-connected",connected);
+  $("tgDeviceConnect").hidden=connected||checking||Boolean(activeDeviceToken);
+  $("tgDeviceConfirmArea").hidden=connected||checking||Boolean(activeDeviceToken);
+  $("tgDeviceReset").hidden=connected||checking||Boolean(activeDeviceToken);
+  $("tgDeviceDisconnect").hidden=!activeDeviceToken;
+  $("tgDeviceNote").textContent=connected?"Ответы по новым заявкам отправляются автоматически. Если это не ваш Telegram, отключите связь. / Жаңа өтінімдерге жауап автоматты түрде келеді.":"На личном телефоне подключите Telegram один раз и введите код из бота. На общем устройстве не сохраняйте подключение. / Жеке телефонда бір рет код енгізіңіз.";
+  $("tgDeviceMessage").textContent=message;
+  if(pendingDevicePayload)$("tgDeviceConnect").href="https://t.me/AlyansMTS_bot?start="+encodeURIComponent(pendingDevicePayload);
+}
+function finishDeviceConnection(token){
+  activeDeviceToken=token;
+  const saved=deviceStoreSet("localStorage",ACTIVE_DEVICE_KEY,token);
+  pendingDeviceToken=null;pendingDevicePayload=null;deviceStoreRemove("sessionStorage",PENDING_DEVICE_KEY);
+  $("tgDeviceCode").value="";
+  showDevice("connected",saved?"":"Браузер не разрешил сохранить подключение. Оно действует только в этой вкладке.");
+}
+async function refreshDevice(){
+  const version=++deviceRefreshVersion;
+  try{
+    if(activeDeviceToken){
+      const token=activeDeviceToken;
+      const result=await deviceApi("status",token,{},8000);
+      if(version!==deviceRefreshVersion||token!==activeDeviceToken)return;
+      if(result.state==="connected"){showDevice("connected");return}
+      activeDeviceToken=null;linkedAttempt=null;deviceStoreRemove("localStorage",ACTIVE_DEVICE_KEY);
+    }
+    const payload=await ensurePendingDevice();
+    if(version!==deviceRefreshVersion)return;
+    $("tgDeviceConnect").href="https://t.me/AlyansMTS_bot?start="+encodeURIComponent(payload);
+    const pending=pendingDeviceToken;
+    showDevice("unpaired");
+    const status=await deviceApi("status",pending,{},8000);
+    if(version!==deviceRefreshVersion||pending!==pendingDeviceToken)return;
+    if(status.state==="connected"){finishDeviceConnection(pending);return}
+    if(status.state==="waiting_code")showDevice("unpaired","Введите 8-значный код, который пришёл в Telegram. / 8 таңбалы кодты енгізіңіз.");
+    else if(["expired","restart"].includes(status.state))showDevice("unpaired","Срок действия кода истёк или попытки закончились. Начните заново. / Қайта бастаңыз.");
+  }catch(e){if(version===deviceRefreshVersion)showDevice(activeDeviceToken?"checking":"unpaired","Не удалось проверить подключение. Обновите страницу или попробуйте ещё раз.");}
+}
+async function confirmDevice(){
+  if(deviceBusy)return;
+  const code=$("tgDeviceCode").value.trim().replace(/\s+/g,"");
+  if(!/^[0-9]{8}$/.test(code)){$("tgDeviceMessage").textContent="Введите 8 цифр из сообщения Telegram.";return}
+  deviceBusy=true;$("tgDeviceConfirm").disabled=true;
+  const version=++deviceRefreshVersion;
+  try{
+    await ensurePendingDevice();const token=pendingDeviceToken;
+    const result=await deviceApi("confirm",token,{code});
+    if(version!==deviceRefreshVersion)return;
+    if(result.state==="connected"){finishDeviceConnection(token);return}
+    if(result.state==="incorrect")showDevice("unpaired","Неверный код. Осталось попыток: "+result.attempts_left+".");
+    else showDevice("unpaired","Код не действует. Нажмите «Начать заново» и получите новый код.");
+  }catch(e){showDevice("unpaired","Не удалось подтвердить код. Попробуйте ещё раз.");}
+  finally{deviceBusy=false;$("tgDeviceConfirm").disabled=false;}
+}
+async function resetPendingDevice(){
+  if(deviceBusy)return;
+  deviceBusy=true;++deviceRefreshVersion;
+  const previous=pendingDeviceToken;
+  pendingDeviceToken=null;pendingDevicePayload=null;deviceStoreRemove("sessionStorage",PENDING_DEVICE_KEY);$("tgDeviceCode").value="";
+  try{if(previous)await deviceApi("disconnect",previous,{},8000)}catch{}
+  finally{deviceBusy=false;await refreshDevice();}
+}
+async function disconnectDevice(){
+  if(deviceBusy||!activeDeviceToken)return;
+  if(!confirm("Отключить Telegram на этом устройстве? Уже поданные заявки останутся подключены. / Бұрынғы өтінімдер қосулы қалады."))return;
+  deviceBusy=true;++deviceRefreshVersion;
+  const token=activeDeviceToken;
+  try{await deviceApi("disconnect",token,{},8000)}catch{alert("Сервер недоступен. Подключение будет удалено из этого браузера, но сервер не подтвердил отключение.");}
+  finally{
+    activeDeviceToken=null;pendingDeviceToken=null;pendingDevicePayload=null;linkedAttempt=null;
+    deviceStoreRemove("localStorage",ACTIVE_DEVICE_KEY);deviceStoreRemove("sessionStorage",PENDING_DEVICE_KEY);
+    deviceBusy=false;await refreshDevice();
+  }
+}
+$("tgDeviceConfirm").addEventListener("click",confirmDevice);
+$("tgDeviceReset").addEventListener("click",resetPendingDevice);
+$("tgDeviceDisconnect").addEventListener("click",disconnectDevice);
+$("tgDeviceCode").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();confirmDevice()}});
+window.addEventListener("focus",()=>{if(!deviceBusy)refreshDevice()});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!deviceBusy)refreshDevice()});
+window.addEventListener("storage",e=>{if(e.key===ACTIVE_DEVICE_KEY&&!deviceBusy){activeDeviceToken=storedToken("localStorage",ACTIVE_DEVICE_KEY);linkedAttempt=null;refreshDevice()}});
+activeDeviceToken=storedToken("localStorage",ACTIVE_DEVICE_KEY);
+pendingDeviceToken=storedToken("sessionStorage",PENDING_DEVICE_KEY);
+refreshDevice();
+
 $("form").addEventListener("submit", async e=>{
   e.preventDefault();
+  if(deviceBusy){alert("Дождитесь завершения подключения Telegram.");return;}
   const btn=$("submitBtn");
   btn.disabled=true;
   btn.textContent="⏳ Отправка...";
-  const n=number();
+  let n=number();
 
   const effects=[...document.querySelectorAll(".effect-option:checked")].map(x=>x.value);
   if(!effects.length){
@@ -166,19 +314,45 @@ $("form").addEventListener("submit", async e=>{
   };
 
   try{
-    const claim=await makeTelegramClaim();
-    row.telegram_claim_hash=claim.hash;
-    const r=await fetchWithTimeout(
-      SUPABASE_URL+"/rest/v1/kaizen",
-      {
-        method:"POST",
-        headers:{...headers(),"Prefer":"return=minimal"},
-        body:JSON.stringify(row)
-      },
-      15000
-    );
-    const txt=await r.text();
-    if(!r.ok) throw new Error("HTTP "+r.status+" — "+txt);
+    let claim, linked=false, devicePayload="";
+    const verifiedToken=activeDeviceToken;
+    if(verifiedToken){
+      // Keep the number and claim on a retry of the same verified submission.
+      const fingerprint=JSON.stringify({...row,kaizen_number:undefined});
+      if(!linkedAttempt||linkedAttempt.fingerprint!==fingerprint||linkedAttempt.token!==verifiedToken){
+        linkedAttempt={fingerprint,token:verifiedToken,number:n,claim:await makeTelegramClaim()};
+      }
+      n=linkedAttempt.number;row.kaizen_number=n;claim=linkedAttempt.claim;
+      row.telegram_claim_hash=claim.hash;
+      try{
+        const result=await deviceApi("submit",verifiedToken,{proposal:row},20000);
+        if(result.ok!==true)throw new Error("Заявка не сохранена. Повторите отправку.");
+        linked=true;linkedAttempt=null;
+      }catch(e){
+        if(e.code==="not_connected"){
+          activeDeviceToken=null;linkedAttempt=null;deviceStoreRemove("localStorage",ACTIVE_DEVICE_KEY);
+          await refreshDevice();
+          throw new Error("Подключение Telegram истекло. Подтвердите его заново или подайте заявку без запоминания. Заявка не сохранена.");
+        }
+        if(e.code==="number_conflict"){linkedAttempt=null;throw new Error("Номер заявки уже занят. Нажмите «Отправить» ещё раз.");}
+        if(e.name==="AbortError")throw new Error("Не получено подтверждение сохранения. Нажмите «Отправить» ещё раз: номер заявки сохранится.");
+        throw e;
+      }
+    }else{
+      claim=await makeTelegramClaim();row.telegram_claim_hash=claim.hash;
+      devicePayload=await ensurePendingDevice();
+      const r=await fetchWithTimeout(
+        SUPABASE_URL+"/rest/v1/kaizen",
+        {
+          method:"POST",
+          headers:{...headers(),"Prefer":"return=minimal"},
+          body:JSON.stringify(row)
+        },
+        15000
+      );
+      const txt=await r.text();
+      if(!r.ok)throw new Error("HTTP "+r.status+" — "+txt);
+    }
 
     $("result").style.display="block";
     $("result").innerHTML=
@@ -190,8 +364,11 @@ $("form").addEventListener("submit", async e=>{
       '<div class="row"><span>Статус / Мәртебе</span><b>На рассмотрении</b></div>'+
       '<img src="'+qr(location.href.split("?")[0]+"?ticket="+n)+'">'+
       '<p class="small">Заявка сохранена в центральной базе. После рассмотрения администратор сообщит решение.</p>'+
-      '<a href="https://t.me/AlyansMTS_bot?start='+encodeURIComponent(claim.code)+'" target="_blank" rel="noopener noreferrer" style="display:block;text-align:center;text-decoration:none;background:#229ED9;color:white;font-weight:bold;padding:13px 16px;border-radius:10px;margin:15px 0 10px">📲 Получать ответ в Telegram / Telegram-да жауап алу</a>'+
-      '<p class="small" style="text-align:center">Подключите Telegram для этой заявки: нажмите кнопку и START / Осы өтінім үшін батырманы басып, БАСТАУ таңдаңыз. Если решение уже принято, бот покажет его сразу. Все подключённые заявки: /my.</p>'+
+      (linked?
+        '<p class="ok">✅ Telegram уже подключён / Telegram қосылған.<br>Решение по этой заявке придёт автоматически. / Жауап автоматты түрде келеді.</p>':
+        '<a href="https://t.me/AlyansMTS_bot?start='+encodeURIComponent(claim.code+"_"+devicePayload)+'" target="_blank" rel="noopener noreferrer" style="display:block;text-align:center;text-decoration:none;background:#229ED9;color:white;font-weight:bold;padding:13px 16px;border-radius:10px;margin:15px 0 10px">📲 Подключить Telegram / Telegram-ды қосу</a>'+
+        '<p class="small" style="text-align:center">Нажмите START. Для следующих заявок один раз введите код из Telegram и сохраните подключение на личном телефоне. / Келесі өтінімдер үшін кодты бір рет енгізіңіз.</p>'+
+        '<p style="text-align:center"><a href="#tgDeviceBox">Ввести код из Telegram / Код енгізу</a></p>')+
       '</div>';
     $("form").reset();
     $("saving").value=0;
