@@ -125,6 +125,13 @@ async function testConnection(){
 }
 testConnection();
 
+async function makeTelegramClaim(){
+  const bytes=crypto.getRandomValues(new Uint8Array(16));
+  const code="C_"+Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(code));
+  return {code,hash:Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("")};
+}
+
 $("form").addEventListener("submit", async e=>{
   e.preventDefault();
   const btn=$("submitBtn");
@@ -159,6 +166,8 @@ $("form").addEventListener("submit", async e=>{
   };
 
   try{
+    const claim=await makeTelegramClaim();
+    row.telegram_claim_hash=claim.hash;
     const r=await fetchWithTimeout(
       SUPABASE_URL+"/rest/v1/kaizen",
       {
@@ -181,8 +190,8 @@ $("form").addEventListener("submit", async e=>{
       '<div class="row"><span>Статус / Мәртебе</span><b>На рассмотрении</b></div>'+
       '<img src="'+qr(location.href.split("?")[0]+"?ticket="+n)+'">'+
       '<p class="small">Заявка сохранена в центральной базе. После рассмотрения администратор сообщит решение.</p>'+
-      '<a href="https://t.me/AlyansMTS_bot?start='+encodeURIComponent(n)+'" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none;background:#229ED9;color:white;font-weight:bold;padding:13px 16px;border-radius:10px;margin:15px 0 10px">📲 Получать ответ в Telegram / Telegram-да жауап алу</a>'+
-      '<p class="small" style="text-align:center">Нажмите кнопку, затем в Telegram нажмите START / Бастау.</p>'+
+      '<a href="https://t.me/AlyansMTS_bot?start='+encodeURIComponent(claim.code)+'" target="_blank" rel="noopener noreferrer" style="display:block;text-align:center;text-decoration:none;background:#229ED9;color:white;font-weight:bold;padding:13px 16px;border-radius:10px;margin:15px 0 10px">📲 Получать ответ в Telegram / Telegram-да жауап алу</a>'+
+      '<p class="small" style="text-align:center">Подключите Telegram для этой заявки: нажмите кнопку и START / Осы өтінім үшін батырманы басып, БАСТАУ таңдаңыз. Если решение уже принято, бот покажет его сразу. Все подключённые заявки: /my.</p>'+
       '</div>';
     $("form").reset();
     $("saving").value=0;
