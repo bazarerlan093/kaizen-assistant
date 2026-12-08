@@ -261,12 +261,15 @@ async function disconnectDevice(){
   if(!confirm("Отключить Telegram на этом устройстве? Уже поданные заявки останутся подключены. / Бұрынғы өтінімдер қосулы қалады."))return;
   deviceBusy=true;++deviceRefreshVersion;
   const token=activeDeviceToken;
-  try{await deviceApi("disconnect",token,{},8000)}catch{alert("Сервер недоступен. Подключение будет удалено из этого браузера, но сервер не подтвердил отключение.");}
-  finally{
+  try{
+    await deviceApi("disconnect",token,{},8000);
     activeDeviceToken=null;pendingDeviceToken=null;pendingDevicePayload=null;linkedAttempt=null;
     deviceStoreRemove("localStorage",ACTIVE_DEVICE_KEY);deviceStoreRemove("sessionStorage",PENDING_DEVICE_KEY);
-    deviceBusy=false;await refreshDevice();
-  }
+  }catch{
+    $("tgDeviceMessage").textContent="Сервер не подтвердил отключение Telegram. Попробуйте отключить его ещё раз. / Сервер растаған жоқ. Қайта ажыратып көріңіз.";
+    return;
+  }finally{deviceBusy=false;}
+  await refreshDevice();
 }
 $("tgDeviceConfirm").addEventListener("click",confirmDevice);
 $("tgDeviceReset").addEventListener("click",resetPendingDevice);
