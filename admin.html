@@ -260,15 +260,17 @@ function render(){
 }
 async function approve(id){
  if(!confirm("Одобрить эту заявку?"))return;
- const {error}=await sb.from("kaizen").update({
+ const {data,error}=await sb.from("kaizen").update({
    status:"Одобрено",
    reward_idea:1000,
    reward_implementation:10000,
    reward_participation:2000,
    payment_status:"Не назначено",
    approved_at:new Date().toISOString()
- }).eq("id",id);
- if(error)alert("Ошибка: "+error.message);else await load();
+ }).eq("id",id).eq("status","На рассмотрении").select("id").maybeSingle();
+ if(error){alert("Ошибка: "+error.message);return;}
+ if(!data)alert("Статус заявки уже изменился. Список будет обновлён.");
+ await load();
 }
 async function completeIdea(id){
  const x=all.find(v=>v.id===id);if(!x)return;
